@@ -1,0 +1,188 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // SpaceQuote Firestore rules, Batch 20 (security review, 1 Dec 2026).
+    // Same as Batch 18, plus:
+    //  1. A watermark code works only once (before, a used code could be entered again to extend the watermark-free time).
+    //  2. A client can mark only a watermark code as used, only one meant for them, and only while redeeming it.
+    //  3. A payment ID record can only be made together with the client's own payment ID.
+    //  4. Help requests: only active clients, and at most one every 30 seconds per client.
+    //  5. Fixed-amount coupons work at sign-up (math.max does not exist in the rules language).
+    function signedIn() { return request.auth != null; }
+    function isOwner() { return signedIn() && request.auth.token.email == 'giri200211@gmail.com'; }
+    function me(uid) { return get(/databases/$(database)/documents/users/$(uid)).data; }
+    function active(uid) { return me(uid).status == 'active' && me(uid).expMs > request.time.toMillis(); }
+    function codeBefore(c) { return get(/databases/$(database)/documents/codes/$(c)).data; }
+    function codeAfter(c) { return getAfter(/databases/$(database)/documents/codes/$(c)).data; }
+    function userAfter(uid) { return getAfter(/databases/$(database)/documents/users/$(uid)).data; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function planOk(k) { return k in ['proj', 'm1', 'm3', 'pm1', 'p6', 'p12']; }
+    // The price of each plan. Keep this the same as the plan list in index.html.
+    function planPrice(k, intro) {
+      return k == 'proj' ? 199 : k == 'm1' ? (intro ? 299 : 499) : k == 'm3' ? 1199 : k == 'pm1' ? 699 : k == 'p6' ? 3499 : 6999;
+    }
+    function couponPrice(c, list) {
+      return c.kind == 'free' ? 0 : c.kind == 'pct' ? math.round(list * (100 - c.value) / 100.0) : (list - c.value > 0 ? list - c.value : 0);
+    }
+    function couponOk(d) {
+      let c = get(/databases/$(database)/documents/codes/$(d.fwCode)).data;
+      return c.type == 'FW' && c.used == false && c.expMs > request.time.toMillis() && c.get('forUid', null) == null
+        && d.listPrice == planPrice(d.planKey, d.intro) && d.price == couponPrice(c, d.listPrice);
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner() || (signedIn() && request.auth.uid == uid);
+
+      // Sign-up: only these fields, correct email, pending status and the correct price.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','company','phone','email','planKey','plan','price','status','expMs','termsV','termsAt','createdAt','qCount','intro','fwCode','fwDesc','listPrice','fwBad'])
+        && request.resource.data.status == 'pending' && request.resource.data.expMs == 0 && request.resource.data.qCount == 0
+        && str(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+        && str(request.resource.data.company, 120) && str(request.resource.data.phone, 20)
+        && request.resource.data.email == request.auth.token.email
+        && planOk(request.resource.data.planKey) && str(request.resource.data.plan, 40)
+        && request.resource.data.intro is bool && (request.resource.data.intro == false || request.resource.data.planKey == 'm1')
+        && request.resource.data.price is int
+        && (('fwCode' in request.resource.data) ? couponOk(request.resource.data)
+            : request.resource.data.price == planPrice(request.resource.data.planKey, request.resource.data.intro));
+
+      // The owner can change anything.
+      allow update: if isOwner();
+
+      // Client: usage counters, renewal request and watermark request, with limits.
+      allow update: if signedIn() && request.auth.uid == uid
+        && changed().hasOnly(['reqPlan','reqAt','qCount','qIds','lastSeen','wmReq'])
+        && (!('qCount' in changed()) || (request.resource.data.qCount is int && request.resource.data.qCount >= 0 && request.resource.data.qCount <= 5000))
+        && (!('qIds' in changed()) || (request.resource.data.qIds is list && request.resource.data.qIds.size() <= 5000))
+        && (!('reqPlan' in changed()) || request.resource.data.reqPlan == null || planOk(request.resource.data.reqPlan))
+        && (!('wmReq' in changed()) || request.resource.data.wmReq == null || request.resource.data.wmReq.days in [30, 365]);
+
+      // Client: mark the email as confirmed (only when Firebase says it is confirmed).
+      allow update: if signedIn() && request.auth.uid == uid && changed().hasOnly(['emailVerified'])
+        && request.resource.data.emailVerified == true && request.auth.token.email_verified == true;
+
+      // Client: watermark removal code. The code must be unused before this change,
+      // and marked as used by this client in the same change.
+      allow update: if signedIn() && request.auth.uid == uid && changed().hasOnly(['wmUntil','wmCode'])
+        && request.resource.data.wmCode is string
+        && codeBefore(request.resource.data.wmCode).used == false
+        && codeAfter(request.resource.data.wmCode).usedBy == request.auth.uid && codeAfter(request.resource.data.wmCode).type == 'WM'
+        && request.resource.data.wmUntil is number
+        && request.resource.data.wmUntil <= request.time.toMillis() + codeAfter(request.resource.data.wmCode).days * 86400000 + 60000
+           + (resource.data.get('wmUntil', 0) > request.time.toMillis() ? resource.data.get('wmUntil', 0) - request.time.toMillis() : 0);
+
+      // Client: payment transaction ID (UTR). 12 digits, used only once, email confirmed for new accounts.
+      allow update: if signedIn() && request.auth.uid == uid
+        && changed().hasOnly(['utr','utrAt','utrFor','utrAmt','reqPlan','reqAt','wmReq','lastSeen'])
+        && changed().hasAll(['utr','utrAt'])
+        && request.resource.data.utr is string && request.resource.data.utr.matches('^[0-9]{12}$')
+        && request.resource.data.utrFor in ['signup','renew','wm']
+        && request.resource.data.utrAmt is int && request.resource.data.utrAmt >= 0 && request.resource.data.utrAmt <= 20000
+        && (request.resource.data.utrFor != 'signup' || request.auth.token.email_verified == true)
+        && (request.resource.data.get('reqPlan', null) == null || planOk(request.resource.data.reqPlan))
+        && !exists(/databases/$(database)/documents/utrs/$(request.resource.data.utr))
+        && getAfter(/databases/$(database)/documents/utrs/$(request.resource.data.utr)).data.uid == request.auth.uid;
+
+      // Client: time of the last help request, at most one every 30 seconds (see "requests" below).
+      allow update: if signedIn() && request.auth.uid == uid && changed().hasOnly(['lastReqAt'])
+        && request.resource.data.lastReqAt == request.time
+        && (resource.data.get('lastReqAt', null) == null || request.time > resource.data.lastReqAt + duration.value(30, 's'));
+
+      allow delete: if isOwner();
+
+      // Saved quotations and settings: only the client, only while the plan is active, only these two folders.
+      match /{sub}/{docId} {
+        // The owner can read a backup copy of every client's quotations (Quotation backup on the dashboard).
+        allow read: if (isOwner() && sub in ['quotes','meta']) || (signedIn() && request.auth.uid == uid && active(uid) && sub in ['quotes','meta']);
+        allow create, update: if signedIn() && request.auth.uid == uid && active(uid) && sub in ['quotes','meta']
+          && request.resource.data.keys().hasOnly(['json','ts'])
+          && request.resource.data.json is string && request.resource.data.json.size() < 1000000
+          && request.resource.data.ts is int;
+        allow delete: if isOwner() || (signedIn() && request.auth.uid == uid && active(uid));
+      }
+    }
+
+    // One record per payment transaction ID, so the same ID cannot be used twice.
+    // It can only be made in the same change that saves this ID on the client's own account.
+    match /utrs/{id} {
+      allow create: if signedIn() && id.matches('^[0-9]{12}$')
+        && request.resource.data.keys().hasOnly(['uid','at','for','amt'])
+        && request.resource.data.uid == request.auth.uid && request.resource.data.at is int
+        && request.resource.data['for'] in ['signup','renew','wm'] && request.resource.data.amt is int
+        && userAfter(request.auth.uid).get('utr', '') == id;
+      allow read, delete: if isOwner();
+    }
+
+    match /codes/{code} {
+      allow get: if signedIn();
+      allow list, create, delete: if isOwner();
+      allow update: if isOwner();
+      // A client marks a watermark code as used only while redeeming it on their own account.
+      // Fee-waiver codes are marked as used by the owner when access is given.
+      allow update: if signedIn() && resource.data.type == 'WM' && resource.data.used == false
+        && resource.data.get('forUid', null) in [null, request.auth.uid]
+        && request.resource.data.used == true && request.resource.data.usedBy == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['used','usedBy','usedAt'])
+        && resource.data.expMs > request.time.toMillis()
+        && userAfter(request.auth.uid).get('wmCode', '') == code;
+    }
+
+    match /designs/{id} {
+      allow read: if isOwner() || resource.data.demo == true || (signedIn() && active(request.auth.uid));
+      allow write: if isOwner();
+    }
+
+    // Client approval links. Anyone with the link can read that one quotation (the link has a long random code).
+    // Nobody can list all links except the owner, and each designer can list only their own.
+    match /shares/{id} {
+      allow get: if true;
+      allow list: if isOwner() || (signedIn() && resource.data.uid == request.auth.uid);
+
+      // The designer makes or updates their own link, only while their plan is active.
+      allow create, update: if signedIn() && (isOwner() || active(request.auth.uid))
+        && request.resource.data.uid == request.auth.uid
+        && (resource == null || resource.data.uid == request.auth.uid)
+        && id.matches('^[A-Za-z0-9]{20,40}$')
+        && request.resource.data.keys().hasOnly(['uid','json','ts','exp','status'])
+        && request.resource.data.status == 'sent'
+        && request.resource.data.json is string && request.resource.data.json.size() < 600000
+        && request.resource.data.ts is int && request.resource.data.exp is int
+        && request.resource.data.exp < request.time.toMillis() + 61 * 86400000;
+
+      // The client answers once: approve or reject, with their name and an optional comment.
+      allow update: if resource.data.status == 'sent' && resource.data.exp > request.time.toMillis()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','by','note','at'])
+        && request.resource.data.status in ['approved','rejected']
+        && str(request.resource.data.by, 80) && request.resource.data.by.size() > 0
+        && str(request.resource.data.note, 500)
+        && request.resource.data.at == request.time;
+
+      allow delete: if isOwner() || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+
+    // Help and support: problem reports and change requests from active clients.
+    // Each one must be saved together with lastReqAt on the client's account, so a client
+    // can send at most one request every 30 seconds.
+    match /requests/{id} {
+      allow create: if signedIn() && active(request.auth.uid) && request.resource.data.uid == request.auth.uid
+        && id.matches('^[A-Za-z0-9]{20,40}$')
+        && userAfter(request.auth.uid).get('lastReqAt', null) == request.time
+        && request.resource.data.keys().hasOnly(['uid','name','company','email','phone','plan','type','text','prio','page','device','status','ts'])
+        && request.resource.data.type in ['p','c'] && request.resource.data.status == 'new'
+        && str(request.resource.data.text, 2000) && request.resource.data.text.size() > 0
+        && str(request.resource.data.name, 80) && str(request.resource.data.company, 120) && str(request.resource.data.email, 120)
+        && str(request.resource.data.phone, 20) && str(request.resource.data.plan, 40) && str(request.resource.data.prio, 10)
+        && str(request.resource.data.page, 40) && str(request.resource.data.device, 120)
+        && request.resource.data.ts is int;
+      // A client reads only their own requests; the owner reads all.
+      allow read: if isOwner() || (signedIn() && resource.data.uid == request.auth.uid);
+      // Only the owner changes the status, and can delete.
+      allow update: if isOwner() && changed().hasOnly(['status','upd','note'])
+        && request.resource.data.status in ['new','seen','prog','done'];
+      allow delete: if isOwner();
+    }
+
+    // Everything else is closed.
+  }
+}

@@ -1,5 +1,5 @@
 /**
- * SpaceQuote owner tools (Batch 3)
+ * SpaceQuote owner tools (Batch 3, safety update in Batch 20)
  *  1. Email alert when a client enters a payment transaction ID (UTR).
  *  2. "Send to Google Sheet": copies the client list into a sheet in your own Google Drive.
  * It runs on your own Google account. Nobody else can see this script or the sheet.
@@ -11,6 +11,9 @@
  *    a client can read only their own record, and only the owner can read the full client list.
  *    So the email and the sheet always use real data from your database, never data from the request.
  *  - Each transaction ID is emailed only once.
+ *  - Batch 20: at most 3 alert emails per client and 60 in total each day, so nobody can use up your
+ *    Gmail sending limit; values that start with = + - @ are written to the sheet as plain text, so a
+ *    client's name can never run as a formula in your sheet; errors no longer show technical details.
  */
 
 // Must be exactly the same as MAIL_KEY in index.html.
@@ -28,7 +31,8 @@ function doPost(e) {
     if (body.type === 'sheet') return sheetExport(body);
     return json({ ok: false, msg: 'unknown request' });
   } catch (err) {
-    return json({ ok: false, msg: 'error: ' + err });
+    console.error(err);
+    return json({ ok: false, msg: 'error' });
   }
 }
 
@@ -64,6 +68,7 @@ function utrAlert(body) {
 
   const props = PropertiesService.getScriptProperties();
   if (props.getProperty('utr_' + utr)) return json({ ok: true, msg: 'already sent' });
+  if (!allowMail_(body.uid)) return json({ ok: false, msg: 'too many alerts today' });
   props.setProperty('utr_' + utr, String(Date.now()));
 
   const what = { signup: 'a new account (' + (u.plan || '') + ')', renew: 'a renewal (' + (PLANS[u.reqPlan] || '') + ')', wm: 'watermark removal' }[u.utrFor] || 'a payment';
@@ -76,7 +81,7 @@ function utrAlert(body) {
     'Email: ' + (u.email || '') + (u.emailVerified ? ' (confirmed)' : ' (not confirmed yet)') + '\n\n' +
     'Please check this transaction ID in your bank or UPI app before you give access.\n' +
     'Then open SpaceQuote, go to Clients, and give access.';
-  MailApp.sendEmail({ to: OWNER_EMAIL, subject: 'SpaceQuote: ' + (u.name || u.email) + ' is waiting for your approval', body: text });
+  MailApp.sendEmail({ to: OWNER_EMAIL, subject: 'SpaceQuote: ' + String(u.name || u.email || 'A client').slice(0, 80) + ' is waiting for your approval', body: text });
   return json({ ok: true });
 }
 
@@ -110,7 +115,7 @@ function sheetExport(body) {
   sh.clear();
   sh.getRange(1, 1, 1, H.length).setValues([H]).setFontWeight('bold').setBackground('#0b6b60').setFontColor('#ffffff');
   if (rows.length) {
-    sh.getRange(2, 1, rows.length, H.length).setValues(rows);
+    sh.getRange(2, 1, rows.length, H.length).setValues(rows.map(r => r.map(safe_)));
     [9, 11, 13, 14, 15, 19].forEach(c => sh.getRange(2, c, rows.length, 1).setNumberFormat('dd-mm-yyyy'));
     [3, 16].forEach(c => sh.getRange(2, c, rows.length, 1).setNumberFormat('@'));
   }
@@ -122,6 +127,32 @@ function sheetExport(body) {
   const count = s => rows.filter(r => r[7] === s).length;
   log.appendRow([new Date(), rows.length, count('Active'), count('Pending'), count('Expired'), count('Blocked')]);
   return json({ ok: true, rows: rows.length, url: ss.getUrl() });
+}
+
+// A value that starts with = + - or @ would run as a formula in Google Sheets.
+// The apostrophe in front makes Sheets keep it as plain text (the apostrophe itself is not shown).
+function safe_(v) {
+  return (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v;
+}
+
+// Alert emails: at most 3 per client and 60 in total each day (Gmail allows about 100 a day).
+function allowMail_(uid) {
+  const lock = LockService.getScriptLock();
+  try { lock.waitLock(5000); } catch (e) { return false; }
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const day = Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+    let c = {};
+    try { c = JSON.parse(props.getProperty('mail_day') || '{}'); } catch (e) { c = {}; }
+    if (c.d !== day || !c.u) c = { d: day, n: 0, u: {} };
+    if (c.n >= 60 || (c.u[uid] || 0) >= 3) return false;
+    c.n += 1;
+    c.u[uid] = (c.u[uid] || 0) + 1;
+    props.setProperty('mail_day', JSON.stringify(c));
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // Creates the "SpaceQuote clients" spreadsheet in your Drive the first time, then reuses it.
